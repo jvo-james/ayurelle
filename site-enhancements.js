@@ -9,7 +9,7 @@
     const variants = images.variants && images.variants[product.slug];
     const color = variants && variants.default;
     if (color && variants.colors && variants.colors[color]) return variants.colors[color].image;
-    return (images.products && images.products[product.slug]) || images.detailAccent || 'images/ayurelle-mark.svg';
+    return (images.products && images.products[product.slug]) || (images.categories && images.categories[product.category]) || images.detailAccent || 'images/ayurelle-mark.svg';
   };
   const productPrice = product => {
     const prices = Array.isArray(product?.variants) ? product.variants.map(variant => Number(variant?.price)).filter(price => Number.isFinite(price) && price >= 0) : [];

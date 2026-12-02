@@ -701,6 +701,10 @@ function saveProduct(event) {
   event.preventDefault();
   const form = event.currentTarget;
   const button = form.querySelector('[type="submit"]');
+  if (uploadCount > 0) {
+    setMessage('[data-product-form-feedback]', 'Please wait for the product image upload to finish before saving.', true);
+    return;
+  }
   (async () => {
     setBusy(button, true, 'Saving product…');
     setMessage('[data-product-form-feedback]', 'Saving your product…');
@@ -713,9 +717,12 @@ function saveProduct(event) {
       if (typeof imageVariants !== 'object' || Array.isArray(imageVariants)) throw new Error('Colour variant images JSON must be an object.');
       const slug = slugify(form.elements.slug.value);
       if (!slug) throw new Error('Enter a valid product slug.');
-      const useRepositoryImages = !!editingProductSlug && form.elements.useRepositoryImages.checked;
-      const images = useRepositoryImages ? [] : [...new Set(draftImages.length ? draftImages : String(form.elements.images.value || '').split('\n').map(v => v.trim()).filter(Boolean))];
+      const keepRepositoryImages = !!editingProductSlug && form.elements.useRepositoryImages.checked;
+      const images = keepRepositoryImages ? [] : [...new Set(draftImages.length ? draftImages : String(form.elements.images.value || '').split('\n').map(v => v.trim()).filter(Boolean))];
       for (const url of images) if (!/^https:\/\//i.test(url)) throw new Error('Every custom image URL must start with https://.');
+      // A photo is optional when creating a listing. Until a custom photo is
+      // uploaded, the storefront uses the relevant category image as a fallback.
+      const useRepositoryImages = keepRepositoryImages || images.length === 0;
       const product = {
         ...raw,
         slug, name: form.elements.name.value.trim(), category: form.elements.category.value,
@@ -731,7 +738,6 @@ function saveProduct(event) {
         contentReviewVersion: 3, updatedAt: serverTimestamp()
       };
       if (!product.name || !product.short || !product.description || !product.size || !Number.isFinite(product.price) || product.price < 0) throw new Error('Please complete the required name, pack size or quantity, description and price fields.');
-      if (!editingProductSlug && images.length === 0) throw new Error('Upload at least one clear product photo before saving a new product.');
       if (slug !== editingProductSlug && products.some(p => p.slug === slug)) throw new Error('That product slug already exists. Choose a unique slug.');
       if (editingProductSlug && slug !== editingProductSlug) {
         const batch = writeBatch(db); batch.set(doc(db, 'products', slug), { ...product, createdAt: raw.createdAt || serverTimestamp() }); batch.delete(doc(db, 'products', editingProductSlug)); await batch.commit();
@@ -1131,7 +1137,9 @@ function bindEvents() {
 }
 function friendlyError(error, fallback = 'We could not complete that change. Please check your connection and try again.') {
   const code = String(error?.code || '');
-  if (code.includes('permission-denied')) return 'Your sign-in was recognised, but the dashboard could not access some store information. Please check the admin access settings and try again.';
+  if (code.includes('permission-denied')) return 'Your sign-in is active, but Firestore blocked this change. Check that your account is an active store admin and that the latest firestore.rules are published.';
+  if (code.includes('failed-precondition')) return 'The database could not complete this change. Check the Firestore setup and try again.';
+  if (code.includes('unavailable')) return 'The database is temporarily unavailable. Check your connection and try again.';
   if (code.includes('unauthenticated') || code.includes('auth/requires-recent-login')) return 'For your security, please sign in again and retry that change.';
   if (code.includes('network') || /network|offline/i.test(error?.message || '')) return 'Please check your internet connection and try again.';
   if (code.includes('email-already-in-use')) return 'That email address is already linked to another account.';

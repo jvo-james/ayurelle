@@ -983,7 +983,12 @@
         if (normalized.slug === 'ayur-hair-tea') { normalized.size = '200 g'; normalized.sizeDetail = '200 g botanical blend'; }
         if (normalized.slug === 'ayur-scalp-detox-mist') normalized.name = 'Rosemary Water Spray';
                 if (remote.useRepositoryImages) {
-          if (base.slug && IMAGES.products && IMAGES.products[base.slug]) IMAGES.products[remote.slug] = IMAGES.products[base.slug];
+          if (base.slug && IMAGES.products && IMAGES.products[base.slug]) {
+            IMAGES.products[remote.slug] = IMAGES.products[base.slug];
+          } else {
+            IMAGES.products = IMAGES.products || {};
+            IMAGES.products[remote.slug] = (IMAGES.categories && IMAGES.categories[remote.category]) || IMAGES.detailAccent || IMAGES.brandStory || '';
+          }
         } else if (Array.isArray(remote.images) && remote.images.length) {
           IMAGES.products[remote.slug] = remote.images[0];
           IMAGES.galleries = IMAGES.galleries || {};
