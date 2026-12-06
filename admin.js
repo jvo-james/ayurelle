@@ -25,6 +25,7 @@ let currentView = 'dashboard';
 let editingProductSlug = null, editingCategorySlug = null, activeOrder = null;
 let draftImages = [];
 let uploadCount = 0;
+let productSaveInFlight = false;
 let lastDataRefresh = 0;
 let lastFullDataRefresh = 0;
 let refreshInFlight = null;
@@ -671,7 +672,7 @@ async function handleImageFiles(files) {
   const accepted = [...files].filter(file => file.type.startsWith('image/'));
   if (!accepted.length) { toast('Choose image files such as JPG, PNG or WebP.', 'error'); return; }
   if (accepted.some(file => file.size > 12 * 1024 * 1024)) { toast('Each image must be 12 MB or smaller.', 'error'); return; }
-  if (draftImages.length + accepted.length > 12) { toast('A product can have up to 12 images in the gallery.', 'error'); return; }
+  if (draftImages.length + uploadCount + accepted.length > 12) { toast('A product can have up to 12 images in the gallery.', 'error'); return; }
   uploadCount += accepted.length;
   const zone = $('[data-upload-zone]'); zone.classList.add('is-uploading'); zone.dataset.uploadStatus = `Uploading ${accepted.length} image${accepted.length === 1 ? '' : 's'}…`;
   const browseButton = $('[data-browse-images]'); if (browseButton) setBusy(browseButton, true, 'Uploading…');
@@ -705,6 +706,8 @@ function saveProduct(event) {
     setMessage('[data-product-form-feedback]', 'Please wait for the product image upload to finish before saving.', true);
     return;
   }
+  if (productSaveInFlight) return;
+  productSaveInFlight = true;
   (async () => {
     setBusy(button, true, 'Saving product…');
     setMessage('[data-product-form-feedback]', 'Saving your product…');
@@ -735,19 +738,43 @@ function saveProduct(event) {
         highlights: form.elements.highlights.value.split('\n').map(v => v.trim()).filter(Boolean),
         contains: form.elements.contains.value.split('\n').map(v => v.trim()).filter(Boolean).map(value => ({ slug: value })),
         variants, imageVariants, images, imageUrl: images[0] || '', useRepositoryImages,
-        contentReviewVersion: 3, updatedAt: serverTimestamp()
+        contentReviewVersion: 3
       };
       if (!product.name || !product.short || !product.description || !product.size || !Number.isFinite(product.price) || product.price < 0) throw new Error('Please complete the required name, pack size or quantity, description and price fields.');
       if (slug !== editingProductSlug && products.some(p => p.slug === slug)) throw new Error('That product slug already exists. Choose a unique slug.');
-      if (editingProductSlug && slug !== editingProductSlug) {
-        const batch = writeBatch(db); batch.set(doc(db, 'products', slug), { ...product, createdAt: raw.createdAt || serverTimestamp() }); batch.delete(doc(db, 'products', editingProductSlug)); await batch.commit();
-      } else {
-        if (!editingProductSlug) product.createdAt = serverTimestamp();
-        await setDoc(doc(db, 'products', slug), product, { merge: true });
+
+      // Product writes go through the authenticated Netlify function. The server
+      // uses Firebase Admin to validate and commit the record atomically, so an
+      // image gallery save does not depend on browser Firestore write permissions.
+      const token = await getIdToken(currentUser, true);
+      const response = await fetch('/.netlify/functions/product-save', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ product, originalSlug: editingProductSlug || '' })
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const saveError = new Error(result.error || `The product could not be saved (HTTP ${response.status}).`);
+        if (response.status === 401) saveError.code = 'unauthenticated';
+        if (response.status === 403) saveError.code = 'permission-denied';
+        throw saveError;
       }
-      $('[data-product-dialog]').close(); await subscribeRealtimeData(['products']); toast(`${product.name} saved. The storefront will pick up the changes.`);
-    } catch (error) { setMessage('[data-product-form-feedback]', friendlyError(error, 'We could not save this product. Please check your connection and try again.'), true); }
-    finally { setBusy(button, false); }
+
+      // The save has been confirmed. Update the admin's local list directly
+      // instead of treating a separate refresh failure as a failed save.
+      const previousProduct = products.find(item => item.slug === editingProductSlug || item.slug === slug);
+      const savedProduct = { ...(previousProduct || {}), ...product, id: result.slug || slug, slug: result.slug || slug };
+      products = products.filter(item => item.slug !== editingProductSlug && item.slug !== savedProduct.slug);
+      products.push(savedProduct);
+      products.sort((a, b) => Number(a.sortOrder || 0) - Number(b.sortOrder || 0) || String(a.name).localeCompare(String(b.name)));
+      $('[data-product-dialog]').close();
+      renderAll();
+      toast(`${product.name} saved successfully. The storefront will pick up the changes.`);
+    } catch (error) {
+      console.error('Product save failed:', error);
+      setMessage('[data-product-form-feedback]', friendlyError(error, error.message || 'We could not save this product. Please try again.'), true);
+    }
+    finally { productSaveInFlight = false; setBusy(button, false); }
   })();
 }
 async function deleteProduct() {
@@ -1137,11 +1164,11 @@ function bindEvents() {
 }
 function friendlyError(error, fallback = 'We could not complete that change. Please check your connection and try again.') {
   const code = String(error?.code || '');
-  if (code.includes('permission-denied')) return 'Your sign-in is active, but Firestore blocked this change. Check that your account is an active store admin and that the latest firestore.rules are published.';
+  if (code.includes('permission-denied')) return 'This account is not authorised to manage the product catalogue. Confirm that it has active store-admin access and try again.';
   if (code.includes('failed-precondition')) return 'The database could not complete this change. Check the Firestore setup and try again.';
   if (code.includes('unavailable')) return 'The database is temporarily unavailable. Check your connection and try again.';
   if (code.includes('unauthenticated') || code.includes('auth/requires-recent-login')) return 'For your security, please sign in again and retry that change.';
-  if (code.includes('network') || /network|offline/i.test(error?.message || '')) return 'Please check your internet connection and try again.';
+  if (code.includes('network') || /network|offline|failed to fetch/i.test(error?.message || '')) return 'Please check your internet connection and try again.';
   if (code.includes('email-already-in-use')) return 'That email address is already linked to another account.';
   if (code.includes('weak-password')) return 'Choose a stronger password with at least 8 characters.';
   if (code.includes('invalid-email')) return 'Please enter a valid email address.';
