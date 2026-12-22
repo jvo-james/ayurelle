@@ -25,6 +25,8 @@ let currentView = 'dashboard';
 let editingProductSlug = null, editingCategorySlug = null, activeOrder = null;
 let draftImages = [];
 let uploadCount = 0;
+let nextImageUploadId = 0;
+const imageUploads = new Map();
 let productSaveInFlight = false;
 let lastDataRefresh = 0;
 let lastFullDataRefresh = 0;
@@ -561,6 +563,7 @@ function syncProductInventoryFields() {
   form.querySelectorAll('[data-inventory-field]').forEach(field => { field.hidden = !tracking; });
 }
 function fillProductForm(product = null) {
+  clearImageUploadItems();
   const form = $('[data-product-form]');
   form.reset();
   editingProductSlug = product?.slug || null;
@@ -645,7 +648,7 @@ function renderDraftImages() {
   grid.innerHTML = draftImages.length ? draftImages.map((url,index) => `<figure class="admin-image-preview"><img src="${esc(url)}" alt="Uploaded product view ${index+1}" loading="lazy"><span>Image ${index+1}${index === 0 ? ' · Cover' : ''}</span><button type="button" data-remove-image="${index}" aria-label="Remove image ${index+1}"><i class="fa-solid fa-xmark"></i></button></figure>`).join('') : `<div class="admin-image-empty"><i class="fa-regular fa-images"></i><span>${editingProductSlug ? 'No custom images selected. Existing repository imagery can be kept for this product.' : 'Upload at least one product photo to finish creating this listing.'}</span></div>`;
   $('[data-product-form]').elements.images.value = draftImages.join('\n');
 }
-async function getUploadSignature(file) {
+async function getUploadSignature(file, signal) {
   const token = await getIdToken(currentUser, true);
   const response = await fetch('/.netlify/functions/cloudinary-sign', {
     method: 'POST',
@@ -654,7 +657,8 @@ async function getUploadSignature(file) {
       'Content-Type': 'application/json',
       Accept: 'application/json'
     },
-    body: JSON.stringify({ fileName: file.name })
+    body: JSON.stringify({ fileName: file.name }),
+    signal
   });
   const signature = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(signature.error || `Could not prepare upload (HTTP ${response.status}).`);
@@ -665,11 +669,21 @@ async function getUploadSignature(file) {
   return signature;
 }
 
-function cloudinaryUpload(file, sign, onProgress) {
+function cloudinaryUpload(file, sign, onProgress, signal) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    const cleanup = () => signal?.removeEventListener('abort', abort);
+    const finish = (callback, value) => { cleanup(); callback(value); };
+    const abort = () => xhr.abort();
+
+    if (signal?.aborted) {
+      reject(new DOMException('Image upload was cancelled.', 'AbortError'));
+      return;
+    }
+
     xhr.open('POST', `https://api.cloudinary.com/v1_1/${encodeURIComponent(sign.cloudName)}/image/upload`);
     xhr.timeout = 120000;
+    signal?.addEventListener('abort', abort, { once: true });
 
     xhr.upload.onprogress = event => {
       // Reserve 100% for Cloudinary's successful response, not just the end
@@ -684,17 +698,17 @@ function cloudinaryUpload(file, sign, onProgress) {
       try { result = JSON.parse(xhr.responseText || '{}'); } catch { /* handled below */ }
 
       if (xhr.status >= 200 && xhr.status < 300 && typeof result.secure_url === 'string' && result.secure_url.startsWith('https://')) {
-        resolve(result);
+        finish(resolve, result);
         return;
       }
 
       const cloudinaryMessage = result.error?.message || result.message;
-      reject(new Error(cloudinaryMessage || `Cloudinary rejected the image (HTTP ${xhr.status}).`));
+      finish(reject, new Error(cloudinaryMessage || `Cloudinary rejected the image (HTTP ${xhr.status}).`));
     };
 
-    xhr.onerror = () => reject(new Error('Network error while sending the image to Cloudinary. Check the connection and Cloudinary access.'));
-    xhr.ontimeout = () => reject(new Error('The image upload timed out before Cloudinary confirmed it. Try a smaller image or retry.'));
-    xhr.onabort = () => reject(new Error('Image upload was cancelled.'));
+    xhr.onerror = () => finish(reject, new Error('Network error while sending the image to Cloudinary. Check the connection and Cloudinary access.'));
+    xhr.ontimeout = () => finish(reject, new Error('The image upload timed out before Cloudinary confirmed it. Try a smaller image or retry.'));
+    xhr.onabort = () => finish(reject, new DOMException('Image upload was cancelled.', 'AbortError'));
 
     const body = new FormData();
     body.append('file', file);
@@ -705,35 +719,144 @@ function cloudinaryUpload(file, sign, onProgress) {
     xhr.send(body);
   });
 }
+
+function clearImageUploadItems() {
+  for (const entry of imageUploads.values()) {
+    if (entry.removeTimer) clearTimeout(entry.removeTimer);
+    entry.controller?.abort();
+  }
+  imageUploads.clear();
+  renderImageUploads();
+}
+
+function renderImageUploads() {
+  const panel = $('[data-upload-feedback]');
+  if (!panel) return;
+  const entries = [...imageUploads.values()];
+  panel.hidden = entries.length === 0;
+  if (!entries.length) {
+    panel.innerHTML = '';
+    return;
+  }
+
+  panel.innerHTML = entries.map(entry => {
+    const percent = Math.max(0, Math.min(100, Number(entry.percent) || 0));
+    const failed = entry.status === 'failed';
+    const complete = entry.status === 'success';
+    const label = failed ? 'Upload failed' : complete ? '100%' : `${percent}%`;
+    const detail = failed ? entry.error : complete ? 'Image uploaded successfully.' : entry.phase === 'signing' ? 'Preparing secure upload…' : 'Uploading to Cloudinary…';
+    const controls = failed
+      ? `<div class="admin-upload-actions"><button type="button" class="admin-upload-action" data-upload-cancel="${entry.id}">Cancel</button><button type="button" class="admin-upload-action is-retry" data-upload-retry="${entry.id}"><i class="fa-solid fa-rotate-right" aria-hidden="true"></i> Retry</button></div>`
+      : complete ? '' : `<div class="admin-upload-actions"><button type="button" class="admin-upload-action" data-upload-cancel="${entry.id}">Cancel</button></div>`;
+    return `<div class="admin-upload-item${failed ? ' is-failed' : complete ? ' is-complete' : ''}">
+      <div class="admin-upload-item-heading"><span class="admin-upload-file-name" title="${esc(entry.file.name)}">${esc(entry.file.name)}</span><strong>${label}</strong></div>
+      <div class="admin-upload-progress-track" role="progressbar" aria-label="Upload progress for ${esc(entry.file.name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><span style="width:${percent}%"></span></div>
+      <div class="admin-upload-item-footer"><small>${esc(detail)}</small>${controls}</div>
+    </div>`;
+  }).join('');
+}
+
+function syncImageUploadControls() {
+  const zone = $('[data-upload-zone]');
+  const browseButton = $('[data-browse-images]');
+  if (uploadCount > 0) {
+    zone?.classList.add('is-uploading');
+    if (browseButton && !browseButton.disabled) setBusy(browseButton, true, 'Uploading…');
+  } else {
+    zone?.classList.remove('is-uploading');
+    if (browseButton?.classList.contains('is-loading')) setBusy(browseButton, false);
+  }
+}
+
+async function runImageUpload(entry) {
+  if (entry.status === 'uploading') return false;
+  const controller = new AbortController();
+  entry.controller = controller;
+  entry.status = 'uploading';
+  entry.phase = 'signing';
+  entry.percent = 0;
+  entry.error = '';
+  uploadCount += 1;
+  syncImageUploadControls();
+  renderImageUploads();
+
+  try {
+    const signature = await getUploadSignature(entry.file, controller.signal);
+    if (controller.signal.aborted) return null;
+    entry.phase = 'uploading';
+    renderImageUploads();
+
+    const uploaded = await cloudinaryUpload(entry.file, signature, percent => {
+      entry.percent = percent;
+      renderImageUploads();
+    }, controller.signal);
+    if (controller.signal.aborted) return null;
+
+    draftImages.push(uploaded.secure_url);
+    $('[data-product-form]').elements.images.value = draftImages.join('\n');
+    renderDraftImages();
+    updateRepositoryImageState();
+
+    entry.status = 'success';
+    entry.percent = 100;
+    entry.phase = 'complete';
+    renderImageUploads();
+    entry.removeTimer = setTimeout(() => {
+      if (imageUploads.get(entry.id) === entry && entry.status === 'success') {
+        imageUploads.delete(entry.id);
+        renderImageUploads();
+      }
+    }, 650);
+    return true;
+  } catch (error) {
+    if (controller.signal.aborted || error?.name === 'AbortError') {
+      imageUploads.delete(entry.id);
+      renderImageUploads();
+      return null;
+    } else {
+      entry.status = 'failed';
+      entry.error = error?.message || 'Image upload failed. Please retry.';
+      renderImageUploads();
+    }
+    return false;
+  } finally {
+    entry.controller = null;
+    uploadCount = Math.max(0, uploadCount - 1);
+    syncImageUploadControls();
+  }
+}
+
+function cancelImageUpload(id) {
+  const entry = imageUploads.get(Number(id));
+  if (!entry) return;
+  if (entry.removeTimer) clearTimeout(entry.removeTimer);
+  entry.controller?.abort();
+  imageUploads.delete(entry.id);
+  renderImageUploads();
+}
+
 async function handleImageFiles(files) {
   const accepted = [...files].filter(file => file.type.startsWith('image/'));
   if (!accepted.length) { toast('Choose image files such as JPG, PNG or WebP.', 'error'); return; }
   if (accepted.some(file => file.size > 12 * 1024 * 1024)) { toast('Each image must be 12 MB or smaller.', 'error'); return; }
-  if (draftImages.length + uploadCount + accepted.length > 12) { toast('A product can have up to 12 images in the gallery.', 'error'); return; }
-  uploadCount += accepted.length;
-  const zone = $('[data-upload-zone]'); zone.classList.add('is-uploading'); zone.dataset.uploadStatus = `Uploading ${accepted.length} image${accepted.length === 1 ? '' : 's'}…`;
-  const browseButton = $('[data-browse-images]'); if (browseButton) setBusy(browseButton, true, 'Uploading…');
+  const reservedSlots = [...imageUploads.values()].filter(entry => entry.status !== 'success').length;
+  if (draftImages.length + reservedSlots + accepted.length > 12) { toast('A product can have up to 12 images in the gallery.', 'error'); return; }
+
   $('[data-use-repo-images]').checked = false;
-  try {
-    const settled = await Promise.allSettled(accepted.map(async file => {
-      const signature = await getUploadSignature(file);
-      const uploaded = await cloudinaryUpload(file, signature, percent => { zone.dataset.uploadStatus = `Uploading ${file.name} · ${percent}%`; });
-      zone.dataset.uploadStatus = `Uploaded ${file.name} · 100%`;
-      return uploaded.secure_url;
-    }));
-    const results = settled.filter(item => item.status === 'fulfilled').map(item => item.value);
-    const failures = settled.filter(item => item.status === 'rejected');
-    draftImages.push(...results);
-    $('[data-product-form]').elements.images.value = draftImages.join('\n');
-    renderDraftImages(); updateRepositoryImageState();
-    if (results.length) toast(`${results.length} image${results.length === 1 ? '' : 's'} uploaded to Cloudinary. Save the product to publish them.${failures.length ? ` ${failures.length} upload${failures.length === 1 ? '' : 's'} failed.` : ''}`, failures.length ? 'error' : 'success');
-    else if (failures.length) throw new Error(failures[0].reason?.message || 'Image upload failed.');
-  } catch (error) {
-    toast(error.message || 'Image upload failed.', 'error');
-  } finally {
-    uploadCount = Math.max(0, uploadCount - accepted.length);
-    zone.classList.remove('is-uploading'); delete zone.dataset.uploadStatus;
-    if (browseButton) setBusy(browseButton, false);
+  const entries = accepted.map(file => {
+    const entry = { id: ++nextImageUploadId, file, status: 'queued', percent: 0, phase: 'signing', error: '', controller: null, removeTimer: null };
+    imageUploads.set(entry.id, entry);
+    return entry;
+  });
+  renderImageUploads();
+
+  const outcomes = await Promise.all(entries.map(entry => runImageUpload(entry)));
+  const uploadedCount = outcomes.filter(Boolean).length;
+  const failedCount = outcomes.filter(result => result === false).length;
+  if (uploadedCount) {
+    toast(`${uploadedCount} image${uploadedCount === 1 ? '' : 's'} uploaded to Cloudinary. Save the product to publish them.${failedCount ? ` ${failedCount} upload${failedCount === 1 ? '' : 's'} failed; retry or cancel them below.` : ''}`, failedCount ? 'error' : 'success');
+  } else if (failedCount) {
+    toast(`${failedCount} image upload${failedCount === 1 ? '' : 's'} failed. Retry or cancel below.`, 'error');
   }
 }
 function saveProduct(event) {
@@ -1105,6 +1228,7 @@ function bindEvents() {
   $$('[data-go-categories]').forEach(button => button.addEventListener('click', () => setView('categories')));
   $$('[data-go-settings]').forEach(button => button.addEventListener('click', () => setView('settings')));
   $$('[data-close-product]').forEach(button => button.addEventListener('click', () => $('[data-product-dialog]').close()));
+  $('[data-product-dialog]').addEventListener('close', clearImageUploadItems);
   $$('[data-close-order]').forEach(button => button.addEventListener('click', () => $('[data-order-dialog]').close()));
   $$('[data-close-message-reply]').forEach(button => button.addEventListener('click', () => $('[data-message-reply-dialog]').close()));
   $('[data-message-reply-form]').addEventListener('submit', sendMessageReply);
@@ -1141,6 +1265,18 @@ function bindEvents() {
   $('[data-upload-zone]').addEventListener('keydown', event => { if (['Enter',' '].includes(event.key) && !event.target.matches('button,input')) { event.preventDefault(); $('[data-image-file]').click(); } });
   $('[data-image-file]').addEventListener('change', event => { if (event.target.files?.length) handleImageFiles(event.target.files); event.target.value = ''; });
   const zone = $('[data-upload-zone]');
+  const uploadFeedback = $('[data-upload-feedback]');
+  uploadFeedback.addEventListener('click', event => {
+    const cancel = event.target.closest('[data-upload-cancel]');
+    if (cancel) { cancelImageUpload(cancel.dataset.uploadCancel); return; }
+    const retry = event.target.closest('[data-upload-retry]');
+    if (retry) {
+      const entry = imageUploads.get(Number(retry.dataset.uploadRetry));
+      if (entry?.status === 'failed') {
+        runImageUpload(entry).then(success => { if (success) toast('Image uploaded to Cloudinary. Save the product to publish it.'); });
+      }
+    }
+  });
   zone.addEventListener('dragover', event => { event.preventDefault(); zone.classList.add('is-dragging'); });
   zone.addEventListener('dragleave', event => { if (!zone.contains(event.relatedTarget)) zone.classList.remove('is-dragging'); });
   zone.addEventListener('drop', event => { event.preventDefault(); zone.classList.remove('is-dragging'); if (event.dataTransfer?.files?.length) handleImageFiles(event.dataTransfer.files); });
