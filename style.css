@@ -1229,3 +1229,7 @@ body:not([data-page="home"]) { padding-top: var(--header-height); }
   .product-sold-out-notice strong { font-size: 17px; }
 }
 
+/* Keep the supplied portrait visible in the homepage hero on narrow screens. */
+@media (max-width: 760px) {
+  .hero-section { background-position: 90% center; }
+}

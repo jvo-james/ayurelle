@@ -647,24 +647,61 @@ function renderDraftImages() {
 }
 async function getUploadSignature(file) {
   const token = await getIdToken(currentUser, true);
-  const response = await fetch('/.netlify/functions/cloudinary-sign', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ fileName: file.name }) });
+  const response = await fetch('/.netlify/functions/cloudinary-sign', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json'
+    },
+    body: JSON.stringify({ fileName: file.name })
+  });
   const signature = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(signature.error || 'Could not prepare upload.');
+  if (!response.ok) throw new Error(signature.error || `Could not prepare upload (HTTP ${response.status}).`);
+
+  if (!signature.cloudName || !signature.apiKey || !signature.timestamp || !signature.publicId || !signature.signature) {
+    throw new Error('The upload service returned incomplete signing details. Check the Netlify Cloudinary settings and try again.');
+  }
   return signature;
 }
+
 function cloudinaryUpload(file, sign, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `https://api.cloudinary.com/v1_1/${encodeURIComponent(sign.cloudName)}/image/upload`);
-    xhr.upload.onprogress = event => { if (event.lengthComputable && onProgress) onProgress(Math.round(event.loaded / event.total * 100)); };
-    xhr.onload = () => {
-      let result = {}; try { result = JSON.parse(xhr.responseText || '{}'); } catch {}
-      if (xhr.status >= 200 && xhr.status < 300 && result.secure_url) resolve(result);
-      else reject(new Error(result.error?.message || `Cloudinary upload failed (${xhr.status}).`));
+    xhr.timeout = 120000;
+
+    xhr.upload.onprogress = event => {
+      // Reserve 100% for Cloudinary's successful response, not just the end
+      // of sending the request body.
+      if (event.lengthComputable && onProgress) {
+        onProgress(Math.min(99, Math.round(event.loaded / event.total * 100)));
+      }
     };
-    xhr.onerror = () => reject(new Error('Network error while uploading to Cloudinary.'));
+
+    xhr.onload = () => {
+      let result = {};
+      try { result = JSON.parse(xhr.responseText || '{}'); } catch { /* handled below */ }
+
+      if (xhr.status >= 200 && xhr.status < 300 && typeof result.secure_url === 'string' && result.secure_url.startsWith('https://')) {
+        resolve(result);
+        return;
+      }
+
+      const cloudinaryMessage = result.error?.message || result.message;
+      reject(new Error(cloudinaryMessage || `Cloudinary rejected the image (HTTP ${xhr.status}).`));
+    };
+
+    xhr.onerror = () => reject(new Error('Network error while sending the image to Cloudinary. Check the connection and Cloudinary access.'));
+    xhr.ontimeout = () => reject(new Error('The image upload timed out before Cloudinary confirmed it. Try a smaller image or retry.'));
     xhr.onabort = () => reject(new Error('Image upload was cancelled.'));
-    const body = new FormData(); body.append('file', file); body.append('api_key', sign.apiKey); body.append('timestamp', String(sign.timestamp)); body.append('folder', sign.folder); body.append('public_id', sign.publicId); body.append('overwrite', 'true'); body.append('signature', sign.signature);
+
+    const body = new FormData();
+    body.append('file', file);
+    body.append('api_key', sign.apiKey);
+    body.append('timestamp', String(sign.timestamp));
+    body.append('public_id', sign.publicId);
+    body.append('signature', sign.signature);
     xhr.send(body);
   });
 }
@@ -681,6 +718,7 @@ async function handleImageFiles(files) {
     const settled = await Promise.allSettled(accepted.map(async file => {
       const signature = await getUploadSignature(file);
       const uploaded = await cloudinaryUpload(file, signature, percent => { zone.dataset.uploadStatus = `Uploading ${file.name} · ${percent}%`; });
+      zone.dataset.uploadStatus = `Uploaded ${file.name} · 100%`;
       return uploaded.secure_url;
     }));
     const results = settled.filter(item => item.status === 'fulfilled').map(item => item.value);
